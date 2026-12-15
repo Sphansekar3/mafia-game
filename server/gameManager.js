@@ -1,6 +1,7 @@
 // gameManager.js — Core Game class: state machine, role assignment,
 // night/day phase logic, vote resolution, win conditions
 
+const crypto = require('crypto');
 const narration = require('./narrator');
 const { getAudioForText } = require('./ttsService');
 
@@ -60,33 +61,45 @@ class Game {
     this.state        = STATE.LOBBY;
     this.round        = 0;
 
-    // { socketId: { name, role, alive, isHost, isBot, socket } }
+    // { socketId: { name, role, alive, isHost, isBot, connected, token, socket } }
     this.players = {};
     this.hostSocketId = null;
 
+    // What the server is waiting for right now. Kept on the game, not on a
+    // socket, so a player who reconnects can still take their turn.
+    this.pending = null;          // night action or vote being collected
+    this.pendingNarration = null; // line the host's phone is speaking
+
     // Night resolution scratch-pad
-    this.mafiaVotes   = {};   // socketId → targetName
     this.doctorTarget = null;
     this.detectiveTarget = null;
     this.nightTarget  = null; // resolved mafia target
 
-    // Vote scratch-pad
-    this.votes = {};          // socketId → targetName|null
+    // Latest public results, replayed to players who reconnect
+    this.dayResult  = null;
+    this.voteResult = null;
+    this.gameResult = null;
+    this.discussionEndsAt = 0;
   }
 
   // ── Player Management ──────────────────────────────────────
 
+  // Returns the private token this player needs to reconnect.
   addPlayer(socket, name, isHost = false) {
+    const token = crypto.randomBytes(16).toString('hex');
     this.players[socket.id] = {
       name,
       role: null,
       alive: true,
       isHost,
       isBot: false,
+      connected: true,
+      token,
       socket,
     };
     if (isHost) this.hostSocketId = socket.id;
     socket.join(this.roomCode);
+    return token;
   }
 
   addBotPlayer(name) {
@@ -105,6 +118,8 @@ class Game {
       alive: true,
       isHost: false,
       isBot: true,
+      connected: true,
+      token: null,
       socket: mockSocket,
     };
   }
@@ -115,26 +130,26 @@ class Game {
     delete this.players[socketId];
   }
 
-  reconnectPlayer(newSocket, name) {
-    // Find player by name
-    const oldEntry = Object.entries(this.players).find(([_, p]) => p.name.toLowerCase() === name.toLowerCase());
+  // Names are public, so only the private token proves who is reconnecting.
+  reconnectPlayer(newSocket, token) {
+    if (typeof token !== 'string' || !token) return null;
+    const oldEntry = Object.entries(this.players).find(([_, p]) => p.token === token);
     if (!oldEntry) return null;
 
     const [oldSocketId, player] = oldEntry;
-    newSocket.join(this.roomCode);
+    const oldSocket = player.socket;
 
-    // Update socket reference
+    clearTimeout(player.dropTimer);
+    player.connected = true;
     player.socket = newSocket;
+    newSocket.join(this.roomCode);
 
     // If socket ID changed, update mapping
     if (oldSocketId !== newSocket.id) {
+      oldSocket.leave(this.roomCode);
       delete this.players[oldSocketId];
       this.players[newSocket.id] = player;
-
-      if (this.hostSocketId === oldSocketId) {
-        this.hostSocketId = newSocket.id;
-        player.isHost = true;
-      }
+      if (this.hostSocketId === oldSocketId) this.hostSocketId = newSocket.id;
     }
 
     return player;
@@ -145,6 +160,7 @@ class Game {
     if (!p) return null;
 
     const mafiaPlayers = Object.values(this.players).filter(x => x.role === 'mafia').map(x => x.name);
+    const owesAction = this.pending && this.pending.waiting.has(p);
 
     return {
       roomCode: this.roomCode,
@@ -156,8 +172,23 @@ class Game {
       mafiaTeam: p.role === 'mafia' ? mafiaPlayers : null,
       alivePlayers: this.alivePlayerNames(),
       currentCount: this.getPlayerCount(),
-      totalPlayers: this.totalPlayers
+      totalPlayers: this.totalPlayers,
+      // Set only if this player still has a choice to make
+      pendingAction: owesAction
+        ? { type: this.pending.type, role: this.pending.role, players: this.pending.targets }
+        : null,
+      dayResult: this.dayResult,
+      discussionRemaining: Math.max(0, Math.ceil((this.discussionEndsAt - Date.now()) / 1000)),
+      voteResult: this.voteResult,
+      gameResult: this.gameResult,
     };
+  }
+
+  // Repeat the current line if the narrator's phone has just come back.
+  resumeNarration(socketId) {
+    if (socketId !== this.hostSocketId || !this.pendingNarration) return;
+    const { text, id, audioUrl } = this.pendingNarration;
+    this.hostSocket().emit('narrate', { text, id, audioUrl });
   }
 
   getPlayerCount() {
@@ -206,10 +237,6 @@ class Game {
     return this.players[this.hostSocketId]?.socket || null;
   }
 
-  isAlive(socketId) {
-    return this.players[socketId]?.alive === true;
-  }
-
   // ── Narration helpers ──────────────────────────────────────
 
   /**
@@ -229,25 +256,76 @@ class Game {
       if (!host) { resolve(); return; }
 
       const id = `nar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      let settled = false;
+      const timer = setTimeout(() => this._finishNarration(id), 18000); // 18s fallback
 
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        host.removeListener('narration-done', onDone);
-        clearTimeout(timer);
-        resolve();
+      this.pendingNarration = {
+        text, id, audioUrl,
+        done: () => { clearTimeout(timer); resolve(); },
       };
-
-      const onDone = (payload) => {
-        if (payload && payload.id === id) finish();
-      };
-
-      host.on('narration-done', onDone);
-      const timer = setTimeout(finish, 18000); // 18s fallback
-
       host.emit('narrate', { text, id, audioUrl });
     });
+  }
+
+  _finishNarration(id) {
+    const current = this.pendingNarration;
+    if (!current || current.id !== id) return;
+    this.pendingNarration = null;
+    current.done();
+  }
+
+  handleNarrationDone(socketId, payload) {
+    if (socketId === this.hostSocketId) this._finishNarration(payload?.id);
+  }
+
+  // ── Collecting choices (night actions and votes) ───────────
+
+  /**
+   * Wait until every listed player has chosen, or 30s pass.
+   * Resolves to a Map of player → target.
+   */
+  _collectChoices({ type, role = null, players, targets, botPick, timeoutPick }) {
+    return new Promise((resolve) => {
+      const picks = new Map();
+      const waiting = new Set(players);
+      let timer = null;
+
+      const finish = () => {
+        if (this.pending !== pending) return;
+        this.pending = null;
+        clearTimeout(timer);
+        for (const p of waiting) picks.set(p, timeoutPick());
+        resolve(picks);
+      };
+
+      const submit = (player, target) => {
+        if (this.pending !== pending || !waiting.delete(player)) return;
+        picks.set(player, target);
+        if (waiting.size === 0) finish();
+      };
+
+      const pending = { type, role, targets, waiting, submit };
+      this.pending = pending;
+      timer = setTimeout(finish, 30000);
+
+      // Bots choose after a short realistic delay
+      for (const p of players) {
+        if (p.isBot) setTimeout(() => submit(p, botPick()), 1500);
+      }
+      if (waiting.size === 0) finish();
+    });
+  }
+
+  // Called for every 'night-action' and 'cast-vote' from a player's phone.
+  handleChoice(type, socketId, payload) {
+    const player = this.players[socketId];
+    if (!player || !player.alive) return;
+    if (!this.pending || this.pending.type !== type) return;
+
+    const target = payload?.target ?? null;
+    const isSkip = type === 'vote' && target === null;
+    if (!isSkip && !this.pending.targets.includes(target)) return;
+
+    this.pending.submit(player, target);
   }
 
   // ── Role Assignment ────────────────────────────────────────
@@ -323,9 +401,10 @@ class Game {
   async runNight() {
     this.state = STATE.NIGHT;
     this.round++;
-    this.mafiaVotes = {};
     this.doctorTarget = null;
     this.detectiveTarget = null;
+    this.dayResult = null;
+    this.voteResult = null;
 
     // 1. phase-night to all clients immediately so screens turn dark & night sound starts
     this.io.to(this.roomCode).emit('phase-night', { round: this.round });
@@ -348,7 +427,12 @@ class Game {
     }
 
     // Wait for all alive mafia to submit (or 30s timeout)
-    await this._collectMafiaActions(aliveMafia, mafiaTargets);
+    const mafiaPicks = await this._collectChoices({
+      type: 'night', role: 'mafia', players: aliveMafia, targets: mafiaTargets,
+      botPick: () => randomFrom(mafiaTargets),
+      timeoutPick: () => randomFrom(mafiaTargets),
+    });
+    this.nightTarget = this._resolveMafiaTarget([...mafiaPicks.values()]);
 
     // turn-end to mafia
     for (const m of aliveMafia) {
@@ -368,7 +452,12 @@ class Game {
       const doc = aliveDoctor[0];
       doc.socket.emit('your-turn', { role: 'doctor', players: doctorTargets });
 
-      await this._collectDoctorAction(doc, doctorTargets);
+      const picks = await this._collectChoices({
+        type: 'night', role: 'doctor', players: [doc], targets: doctorTargets,
+        botPick: () => randomFrom(doctorTargets),
+        timeoutPick: () => randomFrom(doctorTargets),
+      });
+      this.doctorTarget = picks.get(doc);
 
       doc.socket.emit('turn-end', {});
       await this.narrate(narration.doctorClose);
@@ -386,7 +475,12 @@ class Game {
       const det = aliveDetective[0];
       det.socket.emit('your-turn', { role: 'detective', players: detectiveTargets });
 
-      await this._collectDetectiveAction(det, detectiveTargets);
+      const picks = await this._collectChoices({
+        type: 'night', role: 'detective', players: [det], targets: detectiveTargets,
+        botPick: () => randomFrom(detectiveTargets),
+        timeoutPick: () => randomFrom(detectiveTargets),
+      });
+      this.detectiveTarget = picks.get(det);
 
       // Send investigate-result to detective ONLY (never narrated)
       const targetPlayer = this.playerByName(this.detectiveTarget);
@@ -405,147 +499,20 @@ class Game {
     this._resolveNight();
   }
 
-  // Collect mafia night actions
-  _collectMafiaActions(aliveMafia, targets) {
-    return new Promise((resolve) => {
-      const expected = aliveMafia.length;
-      let received = 0;
-      let settled = false;
+  _resolveMafiaTarget(picks) {
+    const tally = new Map();
+    for (const name of picks) tally.set(name, (tally.get(name) || 0) + 1);
 
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        for (const m of aliveMafia) {
-          m.socket.removeListener('night-action', m._nightHandler);
-          delete m._nightHandler;
-        }
-        // Resolve mafia target via majority
-        this.nightTarget = this._resolveMafiaTarget(targets);
-        resolve();
-      };
-
-      for (const m of aliveMafia) {
-        const handler = (payload) => {
-          if (settled) return;
-          if (!m.alive) return; // dead check
-          if (payload && payload.target && targets.includes(payload.target)) {
-            this.mafiaVotes[m.socket.id] = payload.target;
-          }
-          received++;
-          if (received >= expected) finish();
-        };
-        m._nightHandler = handler;
-        m.socket.on('night-action', handler);
-      }
-
-      const timer = setTimeout(() => {
-        // Auto-random for mafia who didn't submit
-        for (const m of aliveMafia) {
-          if (!this.mafiaVotes[m.socket.id]) {
-            this.mafiaVotes[m.socket.id] = randomFrom(targets);
-          }
-        }
-        finish();
-      }, 30000);
-    });
-  }
-
-  _resolveMafiaTarget(targets) {
-    const tally = {};
-    for (const t of Object.values(this.mafiaVotes)) {
-      tally[t] = (tally[t] || 0) + 1;
-    }
-    // Find majority target (or first with max votes if tie)
+    // Majority target (or first with max votes if tie)
     let maxVotes = 0;
     let winner = null;
-    for (const [name, count] of Object.entries(tally)) {
+    for (const [name, count] of tally) {
       if (count > maxVotes) {
         maxVotes = count;
         winner = name;
       }
     }
-    return winner || randomFrom(targets);
-  }
-
-  // Collect doctor night action
-  _collectDoctorAction(doc, targets) {
-    return new Promise((resolve) => {
-      // If doctor is a bot, pick after a short realistic delay (1.5s)
-      if (doc.isBot) {
-        setTimeout(() => {
-          this.doctorTarget = randomFrom(targets);
-          resolve();
-        }, 1500);
-        return;
-      }
-
-      let settled = false;
-      let timer = null;
-
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        if (handler) doc.socket.removeListener('night-action', handler);
-        resolve();
-      };
-
-      const handler = (payload) => {
-        if (settled) return;
-        if (!doc.alive) return;
-        if (payload && payload.target && targets.includes(payload.target)) {
-          this.doctorTarget = payload.target;
-        }
-        finish();
-      };
-
-      doc.socket.on('night-action', handler);
-      timer = setTimeout(() => {
-        this.doctorTarget = randomFrom(targets);
-        finish();
-      }, 30000);
-    });
-  }
-
-  // Collect detective night action
-  _collectDetectiveAction(det, targets) {
-    return new Promise((resolve) => {
-      // If detective is a bot, pick after a short realistic delay (1.5s)
-      if (det.isBot) {
-        setTimeout(() => {
-          this.detectiveTarget = randomFrom(targets);
-          resolve();
-        }, 1500);
-        return;
-      }
-
-      let settled = false;
-      let timer = null;
-
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        if (handler) det.socket.removeListener('night-action', handler);
-        resolve();
-      };
-
-      const handler = (payload) => {
-        if (settled) return;
-        if (!det.alive) return;
-        if (payload && payload.target && targets.includes(payload.target)) {
-          this.detectiveTarget = payload.target;
-        }
-        finish();
-      };
-
-      det.socket.on('night-action', handler);
-      timer = setTimeout(() => {
-        this.detectiveTarget = randomFrom(targets);
-        finish();
-      }, 30000);
-    });
+    return winner;
   }
 
   // ── Night Resolution ───────────────────────────────────────
@@ -593,12 +560,13 @@ class Game {
     }
 
     // Send phase-day to all
-    this.io.to(this.roomCode).emit('phase-day', {
+    this.dayResult = {
       round: this.round,
       killed: killed || null,
       killedRole: killedRole || null,
       saved,
-    });
+    };
+    this.io.to(this.roomCode).emit('phase-day', this.dayResult);
 
     // 5. Check win
     if (this._checkWinCondition()) return;
@@ -607,6 +575,7 @@ class Game {
     this.state = STATE.DISCUSSION;
     await this.narrate(narration.discussionStart);
     const discTime = this.testBots ? 10 : 60; // 10s for bot test mode, 60s for real game
+    this.discussionEndsAt = Date.now() + discTime * 1000;
     this.io.to(this.roomCode).emit('discussion', { duration: discTime });
     await pause(discTime * 1000);
 
@@ -614,94 +583,29 @@ class Game {
     this.state = STATE.VOTING;
     await this.narrate(narration.voteStart);
 
+    const voters = this.alivePlayers();
     const aliveNames = this.alivePlayerNames();
-    this.votes = {};
 
-    // Auto cast bot votes after 2s
-    for (const p of this.alivePlayers()) {
-      if (p.isBot) {
-        setTimeout(() => {
-          if (this.votes[p.socket.id] === undefined && p.alive) {
-            // Bot votes for a random alive player (or skips)
-            const pick = Math.random() < 0.2 ? null : randomFrom(aliveNames);
-            this.votes[p.socket.id] = pick;
-          }
-        }, 1500);
-      }
-    }
+    // Everyone sees the vote; only living players can take part
+    this.io.to(this.roomCode).emit('vote-time', { players: aliveNames });
 
-    // Send vote-time to all alive players
-    for (const p of this.alivePlayers()) {
-      p.socket.emit('vote-time', { players: aliveNames });
-    }
-
-    await this._collectVotes();
-
-    // Resolve votes
-    this._resolveVotes();
-  }
-
-  // Collect votes from all alive players
-  _collectVotes() {
-    return new Promise((resolve) => {
-      const aliveList = this.alivePlayers();
-      const expected = aliveList.length;
-      let received = 0;
-      let settled = false;
-
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        for (const p of aliveList) {
-          if (p._voteHandler) {
-            p.socket.removeListener('cast-vote', p._voteHandler);
-            delete p._voteHandler;
-          }
-        }
-        resolve();
-      };
-
-      for (const p of aliveList) {
-        const handler = (payload) => {
-          if (settled) return;
-          if (!p.alive) return; // dead check
-          if (this.votes[p.socket.id] !== undefined) return; // already voted
-
-          const target = payload?.target || null;
-          this.votes[p.socket.id] = target;
-          received++;
-          if (received >= expected) finish();
-        };
-        p._voteHandler = handler;
-        p.socket.on('cast-vote', handler);
-      }
-
-      const timer = setTimeout(() => {
-        // Auto-abstain for those who didn't vote
-        for (const p of aliveList) {
-          if (this.votes[p.socket.id] === undefined) {
-            this.votes[p.socket.id] = null; // abstain
-          }
-        }
-        finish();
-      }, 30000);
+    const picks = await this._collectChoices({
+      type: 'vote', players: voters, targets: aliveNames,
+      // Bots vote for a random alive player (or skip)
+      botPick: () => (Math.random() < 0.2 ? null : randomFrom(aliveNames)),
+      timeoutPick: () => null, // abstain
     });
+
+    this._resolveVotes(picks);
   }
 
   // ── Vote Resolution ────────────────────────────────────────
 
-  async _resolveVotes() {
+  async _resolveVotes(picks) {
     // Build tally (skip null = abstain)
-    const tally = {};
-    const voteMap = {}; // playerName → target for result broadcast
-
-    for (const [socketId, target] of Object.entries(this.votes)) {
-      const voterName = this.players[socketId]?.name;
-      if (voterName) voteMap[voterName] = target;
-      if (target) {
-        tally[target] = (tally[target] || 0) + 1;
-      }
+    const tally = new Map();
+    for (const target of picks.values()) {
+      if (target) tally.set(target, (tally.get(target) || 0) + 1);
     }
 
     // Find majority
@@ -709,7 +613,7 @@ class Game {
     let eliminated = null;
     let tied = false;
 
-    for (const [name, count] of Object.entries(tally)) {
+    for (const [name, count] of tally) {
       if (count > maxVotes) {
         maxVotes = count;
         eliminated = name;
@@ -728,40 +632,28 @@ class Game {
       eliminated = null;
     }
 
-    if (eliminated) {
-      const p = this.playerByName(eliminated);
-      const role = p?.role || null;
+    const victim = eliminated ? this.playerByName(eliminated) : null;
+    const role = victim?.role || null;
+    if (victim) victim.alive = false;
 
-      await this.narrate(narration.playerEliminated(eliminated, role));
+    // Show the result while the narrator announces it, and hold it on screen
+    // long enough to read who voted for whom before night falls.
+    this.voteResult = {
+      eliminated,
+      role,
+      votes: [...picks].map(([voter, target]) => ({ voter: voter.name, target })),
+    };
+    this.io.to(this.roomCode).emit('vote-result', this.voteResult);
 
-      // Kill the player
-      if (p) p.alive = false;
+    await Promise.all([
+      this.narrate(victim ? narration.playerEliminated(eliminated, role) : narration.noElimination),
+      pause(6000),
+    ]);
+    await pause(2000);
 
-      // Broadcast vote-result
-      this.io.to(this.roomCode).emit('vote-result', {
-        eliminated,
-        role,
-        votes: voteMap,
-      });
-
-      // Send you-died to eliminated
-      if (p) {
-        p.socket.emit('you-died', { killedBy: 'voted' });
-      }
-
-      // Broadcast player-eliminated
-      this.io.to(this.roomCode).emit('player-eliminated', {
-        name: eliminated,
-        role,
-      });
-    } else {
-      await this.narrate(narration.noElimination);
-
-      this.io.to(this.roomCode).emit('vote-result', {
-        eliminated: null,
-        role: null,
-        votes: voteMap,
-      });
+    if (victim) {
+      victim.socket.emit('you-died', { killedBy: 'voted' });
+      this.io.to(this.roomCode).emit('player-eliminated', { name: eliminated, role });
     }
 
     // Check win condition
@@ -805,7 +697,8 @@ class Game {
       alive: p.alive,
     }));
 
-    this.io.to(this.roomCode).emit('game-over', { winner, roles });
+    this.gameResult = { winner, roles };
+    this.io.to(this.roomCode).emit('game-over', this.gameResult);
   }
 }
 

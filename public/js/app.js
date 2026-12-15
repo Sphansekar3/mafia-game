@@ -14,10 +14,14 @@
   let roomCode = null;
   let myName = null;
   let discussionInterval = null;
+  let deadBadgeTimer = null;
+  let toastTimer = null;
+  let currentNarrationId = null;
 
   // Session persistence helpers
-  function saveSession(code, name, hostStatus) {
-    sessionStorage.setItem('mafia_session', JSON.stringify({ roomCode: code, playerName: name, isHost: hostStatus }));
+  // The token is this player's private key to their place in the game.
+  function saveSession(code, token) {
+    sessionStorage.setItem('mafia_session', JSON.stringify({ roomCode: code, token }));
     $('#reconnect-bar').hidden = false;
   }
 
@@ -56,6 +60,38 @@
   function showScreen(name) {
     Object.values(screens).forEach(s => s.classList.remove('active'));
     if (screens[name]) screens[name].classList.add('active');
+  }
+
+  // Fill an element from plain strings and [text, className] pairs.
+  // Names come from other players, so they are only ever added as text, never HTML.
+  function setText(el, ...parts) {
+    el.replaceChildren(...parts.map((part) => {
+      if (typeof part === 'string') return document.createTextNode(part);
+      const span = document.createElement('span');
+      span.textContent = part[0];
+      span.className = part[1];
+      return span;
+    }));
+  }
+
+  // Full-screen message first, then a small badge so the player can watch.
+  function showDead() {
+    isDead = true;
+    const overlay = $('#dead-overlay');
+    clearTimeout(deadBadgeTimer);
+    overlay.classList.remove('is-badge');
+    overlay.hidden = false;
+    deadBadgeTimer = setTimeout(() => overlay.classList.add('is-badge'), 4000);
+  }
+
+  function hideDead() {
+    clearTimeout(deadBadgeTimer);
+    $('#dead-overlay').hidden = true;
+  }
+
+  function stopDiscussionTimer() {
+    clearInterval(discussionInterval);
+    discussionInterval = null;
   }
 
   // ──── Initialise Narrator ────
@@ -106,12 +142,17 @@
     socket.emit('join-room', { roomCode: code, playerName: name });
   });
 
+  function requestReconnect() {
+    const saved = getSavedSession();
+    if (saved && saved.roomCode && saved.token) {
+      $('#reconnect-bar').hidden = false;
+      socket.emit('reconnect-player', { roomCode: saved.roomCode, token: saved.token });
+    }
+  }
+
   $('#btn-reconnect')?.addEventListener('click', () => {
     narrator.unlockAudio();
-    const saved = getSavedSession();
-    if (saved && saved.roomCode && saved.playerName) {
-      socket.emit('reconnect-player', { roomCode: saved.roomCode, playerName: saved.playerName });
-    }
+    requestReconnect();
   });
 
   function showError(msg) {
@@ -129,7 +170,7 @@
 
   socket.on('room-created', (data) => {
     roomCode = data.roomCode;
-    saveSession(roomCode, myName, isHost);
+    saveSession(roomCode, data.token);
     $('#waiting-title').textContent = 'Waiting for players…';
     const codeDisplay = $('#room-code-display');
     codeDisplay.hidden = false;
@@ -137,8 +178,9 @@
     showScreen('waiting');
   });
 
-  socket.on('join-success', () => {
-    saveSession($('#input-room-code').value.trim().toUpperCase(), myName, isHost);
+  socket.on('join-success', (data) => {
+    roomCode = data.roomCode;
+    saveSession(roomCode, data.token);
     $('#waiting-title').textContent = 'Joined!';
     $('#room-code-display').hidden = true;
     showScreen('waiting');
@@ -149,55 +191,62 @@
   });
 
   // ─── Reconnection Handlers ───
-  socket.on('connect', () => {
-    // If we have an active session, auto-reconnect on socket disconnect/reload
-    const saved = getSavedSession();
-    if (saved && saved.roomCode && saved.playerName) {
-      $('#reconnect-bar').hidden = false;
-      socket.emit('reconnect-player', { roomCode: saved.roomCode, playerName: saved.playerName });
-    }
-  });
+  // Runs on every connection, so a dropped or reloaded phone rejoins by itself
+  socket.on('connect', requestReconnect);
 
   socket.on('reconnect-success', (sync) => {
-    console.log('[reconnect] Restored state:', sync);
     roomCode = sync.roomCode;
     isHost = sync.isHost;
     myRole = sync.role;
-    isDead = !sync.alive;
-
-    if (isDead) {
-      $('#dead-overlay').hidden = false;
-    } else {
-      $('#dead-overlay').hidden = true;
+    stopDiscussionTimer();
+    if (isHost && sync.state !== 'NIGHT' && typeof soundManager !== 'undefined') {
+      soundManager.stopNightAmbience();
     }
+
+    const wasDead = isDead;
+    isDead = !sync.alive;
+    if (!isDead || sync.state === 'GAME_OVER') hideDead();
+    else if (!wasDead) showDead();
+
+    const action = sync.pendingAction;
 
     if (sync.state === 'LOBBY') {
       $('#waiting-title').textContent = isHost ? 'Waiting for players…' : 'Joined!';
       $('#player-count-current').textContent = sync.currentCount;
       $('#player-count-total').textContent = sync.totalPlayers;
-      if (isHost) {
-        $('#room-code-display').hidden = false;
-        $('#room-code-value').textContent = roomCode;
-      }
+      $('#room-code-display').hidden = !isHost;
+      $('#room-code-value').textContent = roomCode;
       showScreen('waiting');
-    } else if (sync.state === 'NIGHT') {
-      showScreen('night');
-    } else if (sync.state === 'DISCUSSION') {
-      showScreen('day');
+    } else if (sync.state === 'ROLE_REVEAL') {
+      renderRole(sync);
     } else if (sync.state === 'VOTING') {
-      if (!isDead && sync.alivePlayers) {
-        renderVoteList(sync.alivePlayers);
+      if (sync.voteResult) {
+        renderVoteResult(sync.voteResult);
+      } else {
+        renderVote(sync.alivePlayers, !!action);
       }
-      showScreen('vote');
-    } else if (sync.state === 'GAME_OVER') {
-      showScreen('gameover');
+    } else if (sync.state === 'GAME_OVER' && sync.gameResult) {
+      renderGameOver(sync.gameResult);
+    } else if (sync.state === 'GAME_OVER' && sync.voteResult) {
+      renderVoteResult(sync.voteResult);
+    } else if (sync.state !== 'NIGHT' && sync.dayResult) {
+      renderDay(sync.dayResult);
+      if (sync.discussionRemaining > 0) startDiscussionTimer(sync.discussionRemaining);
     } else {
-      showScreen('day');
+      // Night, or dawn before the news is announced
+      renderNight();
+      if (action) renderNightAction(action);
     }
   });
 
-  socket.on('reconnect-failed', (_err) => {
-    clearSession();
+  socket.on('reconnect-failed', (data) => {
+    const wasPlaying = !screens.home.classList.contains('active');
+    if (wasPlaying) {
+      resetToHome();
+      showError(data?.message || 'You lost your place in that game.');
+    } else {
+      clearSession();
+    }
   });
 
   socket.on('player-count-update', (data) => {
@@ -216,7 +265,9 @@
     civilian:  { emoji: '🏘️', label: 'A CIVILIAN' },
   };
 
-  socket.on('role-assigned', (data) => {
+  socket.on('role-assigned', renderRole);
+
+  function renderRole(data) {
     myRole = data.role;
     const meta = ROLE_META[myRole] || { emoji: '❓', label: myRole.toUpperCase() };
 
@@ -238,7 +289,7 @@
 
     // Auto-transition out after 5 seconds (server will send next phase)
     // We just keep showing role until a phase event arrives
-  });
+  }
 
   // ════════════════════════════════════════════
   //  NARRATION (host only)
@@ -246,6 +297,9 @@
 
   socket.on('narrate', async (data) => {
     if (!isHost) return;
+    // After a short connection drop the server repeats the line we are already speaking
+    if (data.id === currentNarrationId) return;
+    currentNarrationId = data.id;
     try {
       await narrator.speak(data.text, data.id, data.audioUrl);
     } catch (_) { /* handled inside narrator */ }
@@ -256,12 +310,9 @@
   //  NIGHT PHASE
   // ════════════════════════════════════════════
 
-  socket.on('phase-night', (_data) => {
-    // Reset night UI
-    $('#night-action-ui').hidden = true;
-    $('#night-player-list').innerHTML = '';
-    $('#night-text').textContent = 'The night is quiet…';
-    showScreen('night');
+  socket.on('phase-night', () => {
+    stopDiscussionTimer();
+    renderNight();
 
     // Atmospheric night ambient drone on host device
     if (isHost && typeof soundManager !== 'undefined') {
@@ -269,7 +320,16 @@
     }
   });
 
-  socket.on('your-turn', (data) => {
+  function renderNight() {
+    $('#night-action-ui').hidden = true;
+    $('#night-player-list').innerHTML = '';
+    $('#night-text').textContent = 'The night is quiet…';
+    showScreen('night');
+  }
+
+  socket.on('your-turn', renderNightAction);
+
+  function renderNightAction(data) {
     if (isDead) return;
 
     // Build role-specific prompt
@@ -303,7 +363,7 @@
     });
 
     $('#night-action-ui').hidden = false;
-  });
+  }
 
   socket.on('turn-end', () => {
     $('#night-action-ui').hidden = true;
@@ -316,14 +376,15 @@
     const toast = $('#investigate-toast');
     const text = $('#investigate-text');
     if (data.isMafia) {
-      text.innerHTML = `<strong>${data.target}</strong> is <span style="color:#c0392b;font-weight:700">MAFIA</span> 🔪`;
+      setText(text, [data.target, 'name'], ' is ', ['MAFIA', 'text-mafia'], ' 🔪');
     } else {
-      text.innerHTML = `<strong>${data.target}</strong> is <span style="color:#27ae60;font-weight:700">NOT MAFIA</span> ✓`;
+      setText(text, [data.target, 'name'], ' is ', ['NOT MAFIA', 'text-town'], ' ✓');
     }
     toast.hidden = false;
 
     // Auto-dismiss after 5 seconds
-    setTimeout(() => { toast.hidden = true; }, 5000);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 5000);
   });
 
   // ════════════════════════════════════════════
@@ -336,95 +397,75 @@
       soundManager.stopNightAmbience();
     }
 
+    if (isHost && typeof soundManager !== 'undefined') {
+      if (data.killed) soundManager.playDeathHit();
+      else soundManager.playMiracleChime();
+    }
+
+    renderDay(data);
+  });
+
+  function renderDay(data) {
     const ann = $('#day-announcement');
-
     if (data.killed) {
-      if (data.saved) {
-        ann.innerHTML = `<span class="saved-text">It's a miracle!</span> No one died last night. The doctor saved a life!`;
-        if (isHost && typeof soundManager !== 'undefined') soundManager.playMiracleChime();
-      } else {
-        ann.innerHTML = `<span class="death-name">${data.killed}</span> was found dead this morning.<br>They were a <strong>${data.killedRole}</strong>.`;
-        if (isHost && typeof soundManager !== 'undefined') soundManager.playDeathHit();
-      }
+      setText(ann, [data.killed, 'death-name'], ' was found dead this morning. They were a ', [data.killedRole, 'name'], '.');
     } else {
-      ann.innerHTML = `<span class="saved-text">It's a miracle!</span> No one died last night!`;
-      if (isHost && typeof soundManager !== 'undefined') soundManager.playMiracleChime();
+      setText(ann, ["It's a miracle!", 'saved-text'], ' No one died last night!');
     }
-
-    // If killed is null, no one targeted / miracle
-    // If killed is present but saved is true, doctor saved
-    // The server sends killed=null when saved, so handle both patterns:
-    if (!data.killed && !data.saved) {
-      ann.innerHTML = `<span class="saved-text">It's a miracle!</span> No one died last night!`;
-    }
-
     $('#discussion-timer').hidden = true;
     showScreen('day');
-  });
+  }
 
-  socket.on('discussion', (data) => {
-    const timerEl = $('#discussion-timer');
-    timerEl.hidden = false;
-    let remaining = data.duration;
+  socket.on('discussion', (data) => startDiscussionTimer(data.duration));
+
+  function startDiscussionTimer(seconds) {
+    stopDiscussionTimer();
+    $('#discussion-timer').hidden = false;
+    const endsAt = Date.now() + seconds * 1000;
     const valueEl = $('#timer-value');
-    valueEl.textContent = remaining;
-    valueEl.classList.remove('urgent');
 
-    if (discussionInterval) clearInterval(discussionInterval);
-    discussionInterval = setInterval(() => {
-      remaining--;
-      if (remaining <= 0) {
-        clearInterval(discussionInterval);
-        discussionInterval = null;
-        valueEl.textContent = '0';
-        return;
-      }
+    // Counted from the clock, so it stays right if the phone pauses the page
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
       valueEl.textContent = remaining;
-      if (remaining <= 10) valueEl.classList.add('urgent');
-    }, 1000);
-  });
+      valueEl.classList.toggle('urgent', remaining <= 10);
+      if (remaining === 0) stopDiscussionTimer();
+    };
+    discussionInterval = setInterval(tick, 250);
+    tick();
+  }
 
   // ════════════════════════════════════════════
   //  VOTE PHASE
   // ════════════════════════════════════════════
 
-  socket.on('vote-time', (data) => {
-    if (discussionInterval) { clearInterval(discussionInterval); discussionInterval = null; }
+  socket.on('vote-time', (data) => renderVote(data.players, !isDead));
+
+  function renderVote(players, canVote) {
+    stopDiscussionTimer();
 
     const list = $('#vote-player-list');
     list.innerHTML = '';
-    const waitingEl = $('#vote-waiting');
-    const resultEl = $('#vote-result-display');
-    waitingEl.hidden = true;
-    resultEl.hidden = true;
-    $('#btn-skip-vote').hidden = false;
-    $('#btn-skip-vote').disabled = false;
+    list.hidden = false;
+    players.forEach(name => {
+      const btn = document.createElement('button');
+      btn.className = 'player-btn';
+      btn.textContent = name;
+      btn.disabled = !canVote;
+      btn.addEventListener('click', () => castVote(name, list));
+      list.appendChild(btn);
+    });
 
-    if (isDead) {
-      // Dead players can see but not interact
-      data.players.forEach(name => {
-        const btn = document.createElement('button');
-        btn.className = 'player-btn';
-        btn.textContent = name;
-        btn.disabled = true;
-        list.appendChild(btn);
-      });
-      $('#btn-skip-vote').disabled = true;
-      waitingEl.hidden = false;
-    } else {
-      data.players.forEach(name => {
-        const btn = document.createElement('button');
-        btn.className = 'player-btn';
-        btn.textContent = name;
-        btn.addEventListener('click', () => {
-          castVote(name, list);
-        });
-        list.appendChild(btn);
-      });
-    }
+    $('#vote-title').textContent = 'Time to Vote';
+    $('#vote-subtitle').hidden = false;
+    $('#btn-skip-vote').hidden = isDead;
+    $('#btn-skip-vote').disabled = !canVote;
+    $('#vote-waiting-text').textContent = isDead ? 'The town is voting…' : 'Vote cast. Waiting for others…';
+    $('#vote-waiting').hidden = canVote;
+    $('#vote-result-display').hidden = true;
 
     showScreen('vote');
-  });
+  }
 
   // Skip vote button
   $('#btn-skip-vote').addEventListener('click', () => {
@@ -447,30 +488,46 @@
   }
 
   socket.on('vote-result', (data) => {
-    const resultEl = $('#vote-result-display');
-    const textEl = $('#vote-result-text');
+    renderVoteResult(data);
+    if (data.eliminated && isHost && typeof soundManager !== 'undefined') {
+      soundManager.playGavelStrike();
+    }
+  });
+
+  function renderVoteResult(data) {
+    $('#vote-title').textContent = 'The Town Has Voted';
+    $('#vote-subtitle').hidden = true;
+    $('#vote-player-list').hidden = true;
+    $('#btn-skip-vote').hidden = true;
     $('#vote-waiting').hidden = true;
 
+    const textEl = $('#vote-result-text');
     if (data.eliminated) {
-      textEl.innerHTML = `<span style="color:#c0392b;font-weight:700">${data.eliminated}</span> has been eliminated!<br>They were a <strong>${data.role}</strong>.`;
-      if (isHost && typeof soundManager !== 'undefined') {
-        soundManager.playGavelStrike();
-      }
+      setText(textEl, [data.eliminated, 'death-name'], ' has been eliminated! They were a ', [data.role, 'name'], '.');
     } else {
-      textEl.innerHTML = 'The town could not reach a decision.<br>No one is eliminated.';
+      setText(textEl, 'The town could not reach a decision. No one is eliminated.');
     }
 
-    resultEl.hidden = false;
-  });
+    // Who voted for whom
+    $('#vote-breakdown').replaceChildren(...data.votes.map(({ voter, target }) => {
+      const row = document.createElement('li');
+      if (target) {
+        setText(row, [voter, 'voter'], [' voted for ', 'vote-verb'], [target, target === data.eliminated ? 'death-name' : 'name']);
+      } else {
+        setText(row, [voter, 'voter'], [' skipped', 'vote-verb']);
+      }
+      return row;
+    }));
+
+    $('#vote-result-display').hidden = false;
+    showScreen('vote');
+  }
 
   // ════════════════════════════════════════════
   //  PLAYER STATE
   // ════════════════════════════════════════════
 
-  socket.on('you-died', (_data) => {
-    isDead = true;
-    $('#dead-overlay').hidden = false;
-  });
+  socket.on('you-died', showDead);
 
   socket.on('player-eliminated', (_data) => {
     // Informational broadcast — the day announcement / vote result handles display
@@ -481,7 +538,16 @@
   // ════════════════════════════════════════════
 
   socket.on('game-over', (data) => {
-    if (discussionInterval) { clearInterval(discussionInterval); discussionInterval = null; }
+    renderGameOver(data);
+    if (isHost && typeof soundManager !== 'undefined') {
+      if (data.winner === 'mafia') soundManager.playMafiaVictory();
+      else soundManager.playTownVictory();
+    }
+  });
+
+  function renderGameOver(data) {
+    stopDiscussionTimer();
+    hideDead(); // everyone gets a clear view of the final roles
 
     const titleEl = $('#gameover-title');
     const subEl = $('#gameover-subtitle');
@@ -490,12 +556,10 @@
       titleEl.textContent = '🔪 MAFIA WINS';
       titleEl.className = 'gameover-title mafia-wins';
       subEl.textContent = 'The town has fallen to darkness.';
-      if (isHost && typeof soundManager !== 'undefined') soundManager.playMafiaVictory();
     } else {
       titleEl.textContent = '🏘️ TOWN WINS';
       titleEl.className = 'gameover-title town-wins';
       subEl.textContent = 'Justice has prevailed!';
-      if (isHost && typeof soundManager !== 'undefined') soundManager.playTownVictory();
     }
 
     // Build reveal table
@@ -522,25 +586,30 @@
     });
 
     showScreen('gameover');
-  });
+  }
 
   // ════════════════════════════════════════════
   //  PLAY AGAIN
   // ════════════════════════════════════════════
 
-  $('#btn-play-again').addEventListener('click', () => {
+  $('#btn-play-again').addEventListener('click', resetToHome);
+
+  function resetToHome() {
     clearSession();
+    stopDiscussionTimer();
+    hideDead();
+    hideError();
+    if (isHost && typeof soundManager !== 'undefined') soundManager.stopNightAmbience();
     // Reset all local state
     isHost = false;
     myRole = null;
     isDead = false;
     roomCode = null;
     myName = null;
-    $('#dead-overlay').hidden = true;
-    $('#home-error').hidden = true;
+    currentNarrationId = null;
     $('#input-room-code').value = '';
     $('#input-player-name').value = '';
     showScreen('home');
-  });
+  }
 
 })();

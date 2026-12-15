@@ -57,6 +57,11 @@ h1, h2, h3, h4 {
 }
 
 /* ---------- Screen System ---------- */
+/* Hidden elements stay hidden, even if their class sets a display value */
+[hidden] {
+  display: none !important;
+}
+
 .screen {
   position: fixed;
   inset: 0;
@@ -571,6 +576,47 @@ label {
   line-height: 1.6;
 }
 
+.vote-result .death-name {
+  color: #e74c3c;
+  font-weight: 700;
+}
+
+.vote-breakdown {
+  list-style: none;
+  margin: 1.5rem 0 0;
+  padding: 0;
+  text-align: left;
+}
+
+.vote-breakdown li {
+  padding: 0.7rem 0.25rem;
+  border-bottom: 1px solid #1a1a2e;
+  overflow-wrap: anywhere;
+}
+
+.vote-breakdown .voter {
+  color: #ecf0f1;
+}
+
+.vote-verb {
+  color: #8c9a9b;
+}
+
+/* Emphasis inside announcements */
+.name {
+  font-weight: 700;
+}
+
+.text-mafia {
+  color: #e74c3c;
+  font-weight: 700;
+}
+
+.text-town {
+  color: #27ae60;
+  font-weight: 700;
+}
+
 /* ---------- GAME OVER SCREEN ---------- */
 .gameover-title {
   font-size: 2.2rem;
@@ -629,7 +675,7 @@ label {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(0, 0, 0, 0.82);
+  background: rgba(0, 0, 0, 0.95);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -662,6 +708,35 @@ label {
   color: #7f8c8d;
   font-size: 0.9rem;
   margin-top: 0.5rem;
+}
+
+/* After a few seconds it shrinks, so dead players can watch the game */
+.dead-overlay.is-badge {
+  inset: 12px auto auto 12px;
+  padding: 0.35rem 0.8rem;
+  border: 1px solid #c0392b;
+  border-radius: 20px;
+  background: rgba(10, 10, 10, 0.9);
+}
+
+.is-badge .dead-content {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.is-badge .dead-icon {
+  font-size: 0.9rem;
+  margin: 0;
+}
+
+.is-badge .dead-text {
+  font-size: 0.85rem;
+  color: #e74c3c;
+}
+
+.is-badge .dead-sub {
+  display: none;
 }
 
 /* ---------- INVESTIGATE TOAST ---------- */

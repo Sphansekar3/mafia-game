@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
   <title>MAFIA</title>
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/style.css?v=4">
 </head>
 <body>
 
@@ -117,19 +117,20 @@
   <!-- ====== VOTE SCREEN ====== -->
   <section id="screen-vote" class="screen">
     <div class="screen-content">
-      <h2 class="vote-title">Time to Vote</h2>
-      <p class="vote-subtitle">Who do you think is the Mafia?</p>
+      <h2 class="vote-title" id="vote-title">Time to Vote</h2>
+      <p class="vote-subtitle" id="vote-subtitle">Who do you think is the Mafia?</p>
 
       <div id="vote-player-list" class="player-list"></div>
       <button id="btn-skip-vote" class="btn btn-ghost">Skip Vote</button>
 
       <div id="vote-waiting" class="vote-waiting" hidden>
-        <p>Vote cast. Waiting for others…</p>
+        <p id="vote-waiting-text">Vote cast. Waiting for others…</p>
         <div class="waiting-dots"><span></span><span></span><span></span></div>
       </div>
 
       <div id="vote-result-display" class="vote-result" hidden>
         <p id="vote-result-text" class="vote-result-text"></p>
+        <ul id="vote-breakdown" class="vote-breakdown"></ul>
       </div>
     </div>
   </section>
@@ -172,6 +173,6 @@
   <script src="/socket.io/socket.io.js"></script>
   <script src="js/soundManager.js?v=3"></script>
   <script src="js/narrator.js?v=3"></script>
-  <script src="js/app.js?v=3"></script>
+  <script src="js/app.js?v=4"></script>
 </body>
 </html>

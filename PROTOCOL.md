@@ -27,13 +27,16 @@
 |-------|---------|-------------|
 | `create-room` | `{ playerCount: number }` | Host creates a room |
 | `join-room` | `{ roomCode: string, playerName: string }` | Player joins with name |
+| `reconnect-player` | `{ roomCode: string, token: string }` | Returning player takes back their place |
 
 #### Server → Client
 
 | Event | Payload | Description |
 |-------|---------|-------------|
-| `room-created` | `{ roomCode: string }` | Sent to host after room creation |
-| `join-success` | `{ }` | Confirms player joined successfully |
+| `room-created` | `{ roomCode: string, token: string }` | Sent to host after room creation. `token` is private and needed to reconnect. |
+| `join-success` | `{ roomCode: string, token: string }` | Confirms player joined successfully. `token` is private and needed to reconnect. |
+| `reconnect-success` | current state | Sent to the returning player only. `pendingAction` is set if they still have a choice to make. |
+| `reconnect-failed` | `{ message: string }` | Wrong token, or the room has closed. |
 | `join-error` | `{ message: string }` | Room not found, full, duplicate name, etc. |
 | `player-count-update` | `{ current: number, total: number }` | Broadcast to ALL in room. NO player names. |
 
@@ -85,7 +88,7 @@
 | `phase-day` | `{ round: number, killed: string\|null, killedRole: string\|null, saved: boolean }` | Day begins. `killed` is null if doctor saved. |
 | `discussion` | `{ duration: number }` | Discussion timer (seconds) |
 | `vote-time` | `{ players: string[] }` | Time to vote. Show alive players list + "Skip" option. |
-| `vote-result` | `{ eliminated: string\|null, role: string\|null, votes: {[player]: string} }` | null if tie/skip majority. `votes` shows who voted for whom. |
+| `vote-result` | `{ eliminated: string\|null, role: string\|null, votes: {voter: string, target: string\|null}[] }` | `eliminated` is null if tie/skip majority. `votes` shows who voted for whom (`target` null = skipped). Stays on screen at least 8 seconds. |
 
 #### Client → Server
 
@@ -162,15 +165,11 @@ Day Phase Sequence:
   7. Send discussion { duration: 60 } to all
   8. Wait 60 seconds
   9. narrate("Time to vote! Choose who to eliminate, or skip.") → wait
-  10. Send vote-time to all alive players
+  10. Send vote-time to everyone (only alive players can vote)
   11. Wait for all votes (or 30s timeout → abstain)
   12. Resolve votes: majority → eliminate, tie → no elimination
-  13. If eliminated:
-      narrate("[Name] has been eliminated by the town! They were a [role].") → wait
-      Send vote-result, you-died, player-eliminated
-  14. Else:
-      narrate("The town could not reach a decision. No one is eliminated.") → wait
-      Send vote-result (eliminated: null)
+  13. Send vote-result (who voted for whom) while narrating the outcome → hold at least 8s
+  14. If eliminated: send you-died, player-eliminated
   15. Check win condition → if game over, go to GAME_OVER
   16. Else → back to NIGHT
 ```

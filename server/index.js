@@ -33,15 +33,47 @@ function generateRoomCode() {
   return code;
 }
 
+// Letters, numbers, emoji and accents are fine. Markup characters are removed
+// because names are also sent to the text-to-speech service.
+function cleanName(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.replace(/[\u0000-\u001f\u007f<>&]/g, '').replace(/\s+/g, ' ').trim();
+  return Array.from(text).slice(0, 16).join('').trim();
+}
+
+function cleanCode(value) {
+  return typeof value === 'string' ? value.toUpperCase().trim() : '';
+}
+
+// Phones often drop the connection when the screen locks or the player
+// switches apps, so a lobby place is kept for a minute.
+const LOBBY_GRACE_MS = 60000;
+
+function dropFromLobby(code, game, player) {
+  if (game.state !== 'LOBBY' || player.connected) return;
+
+  if (player.isHost) {
+    // The host's phone is the narrator, so the room cannot go on without it
+    io.to(code).emit('reconnect-failed', { message: 'The host left, so this room has closed.' });
+    for (const p of Object.values(game.players)) clearTimeout(p.dropTimer);
+    delete rooms[code];
+    console.log(`[room] ${code} closed (host left)`);
+    return;
+  }
+  game.removePlayer(player.socket.id);
+  game.broadcastPlayerCount();
+}
+
 // ── Socket.IO Connection Handler ─────────────────────────────────
 
 io.on('connection', (socket) => {
   console.log(`[connect] ${socket.id}`);
 
   // ─── Create Room ───
-  socket.on('create-room', ({ playerCount, hostName, testBots }) => {
+  socket.on('create-room', (payload) => {
+    const { playerCount, hostName, testBots } = payload || {};
     const count = parseInt(playerCount, 10);
-    const name = (hostName || 'Host').trim();
+    const name = cleanName(hostName) || 'Host';
     if (!count || count < 5 || count > 12) {
       socket.emit('join-error', { message: 'Player count must be between 5 and 12.' });
       return;
@@ -51,12 +83,12 @@ io.on('connection', (socket) => {
     const game = new Game(roomCode, count, io, !!testBots);
 
     // Host joins automatically as first player with their chosen name
-    game.addPlayer(socket, name, true);
+    const token = game.addPlayer(socket, name, true);
     socket.data = { roomCode, isHost: true };
 
     rooms[roomCode] = game;
 
-    socket.emit('room-created', { roomCode });
+    socket.emit('room-created', { roomCode, token });
     game.broadcastPlayerCount();
 
     console.log(`[room] ${roomCode} created by ${name} (${socket.id}) for ${count} players (testBots: ${!!testBots})`);
@@ -74,9 +106,9 @@ io.on('connection', (socket) => {
   });
 
   // ─── Join Room ───
-  socket.on('join-room', ({ roomCode, playerName }) => {
-    const code = (roomCode || '').toUpperCase().trim();
-    const name = (playerName || '').trim();
+  socket.on('join-room', (payload) => {
+    const code = cleanCode(payload?.roomCode);
+    const name = cleanName(payload?.playerName);
 
     if (!name) {
       socket.emit('join-error', { message: 'Please enter a name.' });
@@ -94,6 +126,15 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // Someone who lost their connection and is joining again takes their old place
+    const dropped = Object.values(game.players).find(
+      (p) => !p.connected && !p.isHost && p.name.toLowerCase() === name.toLowerCase()
+    );
+    if (dropped) {
+      clearTimeout(dropped.dropTimer);
+      dropFromLobby(code, game, dropped);
+    }
+
     if (game.getPlayerCount() >= game.totalPlayers) {
       socket.emit('join-error', { message: 'Room is full.' });
       return;
@@ -104,10 +145,10 @@ io.on('connection', (socket) => {
       return;
     }
 
-    game.addPlayer(socket, name);
+    const token = game.addPlayer(socket, name);
     socket.data = { roomCode: code, isHost: false };
 
-    socket.emit('join-success', {});
+    socket.emit('join-success', { roomCode: code, token });
     game.broadcastPlayerCount();
 
     console.log(`[join] ${name} → ${code} (${game.getPlayerCount()}/${game.totalPlayers})`);
@@ -120,53 +161,34 @@ io.on('connection', (socket) => {
   });
 
   // ─── Reconnect Room ───
-  socket.on('reconnect-player', ({ roomCode, playerName }) => {
-    const code = (roomCode || '').toUpperCase().trim();
-    const name = (playerName || '').trim();
+  socket.on('reconnect-player', (payload) => {
+    const code = cleanCode(payload?.roomCode);
 
     const game = rooms[code];
     if (!game) {
-      socket.emit('reconnect-failed', { message: 'Room no longer exists.' });
+      socket.emit('reconnect-failed', { message: 'That game has ended.' });
       return;
     }
 
-    const player = game.reconnectPlayer(socket, name);
+    const player = game.reconnectPlayer(socket, payload?.token);
     if (!player) {
-      socket.emit('reconnect-failed', { message: 'Player record not found.' });
+      socket.emit('reconnect-failed', { message: 'You lost your place in that game.' });
       return;
     }
 
     socket.data = { roomCode: code, isHost: player.isHost };
-    const syncData = game.getCurrentStateForPlayer(socket.id);
-    socket.emit('reconnect-success', syncData);
+    socket.emit('reconnect-success', game.getCurrentStateForPlayer(socket.id));
+    game.resumeNarration(socket.id);
 
-    console.log(`[reconnect] ${name} resumed in ${code} (State: ${game.state})`);
+    console.log(`[reconnect] ${player.name} resumed in ${code} (State: ${game.state})`);
   });
 
-  // ─── Night Action (forwarded to game logic) ───
-  socket.on('night-action', (payload) => {
-    const code = socket.data?.roomCode;
-    const game = rooms[code];
-    if (!game) return;
+  // ─── Choices and narration (the game decides what counts) ───
+  const currentGame = () => rooms[socket.data?.roomCode];
 
-    // Dead players cannot submit actions
-    if (!game.isAlive(socket.id)) return;
-
-    // The action handlers are registered dynamically in gameManager.js
-    // via socket.on inside the game — this is a fallback no-op.
-  });
-
-  // ─── Cast Vote ───
-  socket.on('cast-vote', (payload) => {
-    const code = socket.data?.roomCode;
-    const game = rooms[code];
-    if (!game) return;
-
-    // Dead players cannot vote
-    if (!game.isAlive(socket.id)) return;
-
-    // Vote handlers are registered dynamically in gameManager.js
-  });
+  socket.on('night-action', (payload) => currentGame()?.handleChoice('night', socket.id, payload));
+  socket.on('cast-vote', (payload) => currentGame()?.handleChoice('vote', socket.id, payload));
+  socket.on('narration-done', (payload) => currentGame()?.handleNarrationDone(socket.id, payload));
 
   // ─── Disconnect ───
   socket.on('disconnect', () => {
@@ -176,17 +198,11 @@ io.on('connection', (socket) => {
       const player = game.players[socket.id];
       if (player) {
         console.log(`[disconnect] ${player.name} left ${code}`);
-        // During lobby, remove fully; during game, mark dead but keep
+        player.connected = false;
         if (game.state === 'LOBBY') {
-          game.removePlayer(socket.id);
-          game.broadcastPlayerCount();
-          // Clean up empty rooms
-          if (game.getPlayerCount() === 0) {
-            delete rooms[code];
-            console.log(`[room] ${code} destroyed (empty)`);
-          }
+          player.dropTimer = setTimeout(() => dropFromLobby(code, game, player), LOBBY_GRACE_MS);
         }
-        // During game — player is just gone; their actions time out
+        // During game — they can reconnect; until then their choices time out
       }
     }
     console.log(`[disconnect] ${socket.id}`);
